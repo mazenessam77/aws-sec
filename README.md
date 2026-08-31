@@ -11,17 +11,11 @@ only ever reach a CloudFront distribution; the load balancer only accepts traffi
 CloudFront; the application servers have no public address; and the database has no route
 off the VPC at all.
 
-## Request path
+## Architecture
 
-```mermaid
-flowchart TD
-    U[Internet] --> CF[CloudFront]
-    CF --> W[AWS WAF]
-    W -->|/static/*, default| S3[(Private S3<br/>React build)]
-    W -->|/api/*| ALB[Application Load Balancer]
-    ALB --> EC2[EC2 Auto Scaling Group<br/>Express API :8080<br/>private subnets]
-    EC2 --> RDS[(RDS MySQL<br/>isolated subnets)]
-```
+![Architecture diagram](docs/architecture.png)
+
+## Request path
 
 CloudFront terminates TLS and splits traffic by path. The default behaviour and
 `/static/*` are served from a private S3 bucket that holds the compiled React build;
