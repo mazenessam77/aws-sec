@@ -1,0 +1,90 @@
+#!/bin/bash
+set -euo pipefail
+
+dnf install -y nodejs npm git jq mariadb105 amazon-cloudwatch-agent
+mkdir -p /var/log/app /srv
+
+git clone --depth 1 "${app_repository_url}" /srv/app
+
+# Database credentials are read at boot so they never land in the launch
+# template or in Terraform state output.
+SECRET=$(aws secretsmanager get-secret-value \
+  --region "${region}" \
+  --secret-id "${db_secret_arn}" \
+  --query SecretString --output text)
+
+DB_HOST=$(echo "$SECRET" | jq -r .host)
+DB_PORT=$(echo "$SECRET" | jq -r .port)
+DB_USER=$(echo "$SECRET" | jq -r .username)
+DB_PASS=$(echo "$SECRET" | jq -r .password)
+DB_NAME=$(echo "$SECRET" | jq -r .dbname)
+
+# The app ships its database settings as a checked-in module rather than
+# reading the environment, so the file is generated instead of an .env.
+cat >/srv/app/node-express-server/app/config/db.config.js <<CONFIG
+module.exports = {
+  HOST: "$DB_HOST",
+  PORT: $DB_PORT,
+  USER: "$DB_USER",
+  PASSWORD: "$DB_PASS",
+  DB: "$DB_NAME",
+  dialect: "mysql",
+  pool: { max: 5, min: 0, acquire: 30000, idle: 10000 }
+};
+CONFIG
+
+chmod 600 /srv/app/node-express-server/app/config/db.config.js
+
+npm --prefix /srv/app/node-express-server install --omit=dev
+
+useradd --system --home-dir /srv/app --shell /sbin/nologin app || true
+chown -R app:app /srv/app /var/log/app
+
+# The client is served from S3 through CloudFront, so this instance runs only
+# the API and the load balancer talks to it directly.
+cat >/etc/systemd/system/api.service <<UNIT
+[Unit]
+Description=Express API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=app
+WorkingDirectory=/srv/app/node-express-server
+Environment=NODE_ENV=production
+Environment=PORT=${app_port}
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/app/api.log
+StandardError=append:/var/log/app/api.log
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat >/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<CWAGENT
+{
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/app/api.log",
+            "log_group_name": "${log_group_name}",
+            "log_stream_name": "{instance_id}/api"
+          }
+        ]
+      }
+    }
+  }
+}
+CWAGENT
+
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+systemctl daemon-reload
+systemctl enable --now api
